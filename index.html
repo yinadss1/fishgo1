@@ -1,0 +1,815 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <!-- 关键：适配移动端视口，禁止缩放 -->
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>垂钓大师 - 全平台兼容版</title>
+    <style>
+        body {
+            margin: 0; padding: 0;
+            background-color: #121212;
+            overflow: hidden; /* 禁止滚动 */
+            touch-action: none; /* 禁止浏览器默认手势 */
+            font-family: "Microsoft YaHei", sans-serif;
+            user-select: none; -webkit-user-select: none;
+            height: 100vh; width: 100vw;
+        }
+        #gameContainer { 
+            position: relative; 
+            width: 100%; height: 100%;
+            background: #2c3e50;
+        }
+        canvas { display: block; width: 100%; height: 100%; cursor: crosshair; }
+        
+        #uiLayer {
+            position: absolute; top: 0; left: 0; width: 100%; height: 80px;
+            background: linear-gradient(to bottom, rgba(0,0,0,0.8), transparent);
+            display: flex; justify-content: space-around; align-items: center;
+            color: white; font-weight: bold; font-size: 18px; pointer-events: none;
+            z-index: 5; padding-top: 10px; box-sizing: border-box;
+        }
+        
+        #msgDisplay {
+            position: absolute; top: 30%; width: 100%; text-align: center;
+            color: #f1c40f; font-size: 32px; font-weight: 900;
+            text-shadow: 2px 2px 4px black; pointer-events: none; opacity: 0;
+            transition: opacity 0.2s; z-index: 6;
+        }
+
+        .overlay {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0,0,0,0.85); 
+            display: flex; flex-direction: column; justify-content: center; align-items: center;
+            color: white; z-index: 10; backdrop-filter: blur(5px);
+        }
+        
+        .btn {
+            padding: 15px 60px; font-size: 22px; cursor: pointer;
+            background: linear-gradient(135deg, #f1c40f, #e67e22);
+            border: none; color: #2c3e50; border-radius: 50px; margin-top: 30px; 
+            font-weight: 900; box-shadow: 0 5px 20px rgba(230, 126, 34, 0.5);
+            transition: transform 0.1s; pointer-events: auto;
+        }
+        .btn:active { transform: scale(0.90); }
+
+        #muteBtn {
+            pointer-events: auto; cursor: pointer;
+            font-size: 24px; background: rgba(0,0,0,0.5);
+            padding: 8px 12px; border-radius: 12px;
+            backdrop-filter: blur(4px);
+        }
+    </style>
+</head>
+<body>
+
+<div id="gameContainer">
+    <canvas id="gameCanvas"></canvas>
+    
+    <div id="uiLayer">
+        <div>🌊 <span id="levelDisplay">1</span></div>
+        <div>🐟 <span id="catchDisplay">0</span>/3</div>
+        <div>🪱 <span id="baitDisplay" style="color:#ff7675">5</span></div>
+        <div id="muteBtn" onclick="toggleAudio()">🔊</div>
+    </div>
+    
+    <div id="msgDisplay"></div>
+
+    <div id="startScreen" class="overlay">
+        <h1 style="font-size: 42px; color: #3498db; margin-bottom: 10px;">垂钓大师</h1>
+        <h2 style="font-size: 20px; color: #f1c40f;">全平台通用版</h2>
+        <div style="margin-top:20px; color:#bdc3c7; text-align:center; line-height: 1.8; font-size: 16px; padding: 0 20px;">
+            目标：每关捕获 3 条鱼<br>
+            操作：<b>鼠标/手指 按住蓄力抛竿</b><br>
+            <b>咬钩后 按住 收线</b><br>
+            <span style="color:#ff7675">鱼狂暴时(震动/水花)请松手！</span>
+        </div>
+        <button class="btn" onclick="startGame()">开始钓鱼</button>
+    </div>
+
+    <div id="gameOverScreen" class="overlay" style="display: none;">
+        <h1 id="endTitle"></h1>
+        <p id="endReason" style="color: #ff7675; font-size: 18px;"></p>
+        <button class="btn" onclick="game.restartGame()">再试一次</button>
+    </div>
+</div>
+
+<script>
+// === 1. 音频引擎 (保持不变) ===
+class AudioManager {
+    constructor() {
+        this.ctx = null;
+        this.isPlaying = false;
+        this.isMuted = false;
+        this.sequencerTimer = null;
+        this.beat = 0;
+    }
+
+    init() {
+        if (!this.ctx) {
+            this.ctx = new (window.AudioContext || window.webkitAudioContext)();
+            this.createNoiseBuffer();
+        }
+        if (this.ctx.state === 'suspended') this.ctx.resume();
+    }
+
+    createNoiseBuffer() {
+        const bufferSize = this.ctx.sampleRate * 2;
+        this.noiseBuffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
+        const data = this.noiseBuffer.getChannelData(0);
+        for (let i = 0; i < bufferSize; i++) data[i] = Math.random() * 2 - 1;
+    }
+
+    startBGM() {
+        if (this.isPlaying || this.isMuted) return;
+        this.isPlaying = true;
+        this.playBeat();
+    }
+
+    stopBGM() {
+        this.isPlaying = false;
+        clearTimeout(this.sequencerTimer);
+    }
+
+    playBeat() {
+        if (!this.isPlaying || !this.ctx) return;
+        const bassNotes = [110, 0, 110, 130,  146, 0, 130, 110];
+        const melNotes =  [440, 0, 0,   523,  0,   0, 587, 0];
+        let freq = bassNotes[this.beat % 8];
+        if (freq > 0) this.playTone(freq * 0.5, 'sawtooth', 0.1, 0.15);
+        let mFreq = melNotes[this.beat % 8];
+        if (mFreq > 0 && Math.random() > 0.3) this.playTone(mFreq, 'square', 0.05, 0.05);
+        if (this.beat % 2 === 0) this.playNoise(0.05, 2000, 8000, 0.05); 
+        if (this.beat % 4 === 2) this.playNoise(0.1, 800, 100, 0.2);
+        this.beat++;
+        this.sequencerTimer = setTimeout(() => this.playBeat(), 200);
+    }
+
+    playNoise(duration, startFreq, endFreq, volume) {
+        if (this.isMuted || !this.ctx) return;
+        const src = this.ctx.createBufferSource();
+        src.buffer = this.noiseBuffer;
+        const filter = this.ctx.createBiquadFilter();
+        filter.type = 'lowpass';
+        filter.frequency.setValueAtTime(startFreq, this.ctx.currentTime);
+        filter.frequency.exponentialRampToValueAtTime(endFreq, this.ctx.currentTime + duration);
+        const gain = this.ctx.createGain();
+        gain.gain.setValueAtTime(volume, this.ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.01, this.ctx.currentTime + duration);
+        src.connect(filter); filter.connect(gain); gain.connect(this.ctx.destination);
+        src.start(); src.stop(this.ctx.currentTime + duration);
+    }
+
+    playTone(freq, type, duration, vol=0.1) {
+        if (this.isMuted || !this.ctx) return;
+        const osc = this.ctx.createOscillator();
+        const gain = this.ctx.createGain();
+        osc.type = type;
+        osc.frequency.value = freq;
+        gain.gain.setValueAtTime(vol, this.ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.01, this.ctx.currentTime + duration);
+        osc.connect(gain); gain.connect(this.ctx.destination);
+        osc.start(); osc.stop(this.ctx.currentTime + duration);
+    }
+
+    sfxCast() { this.playTone(600, 'triangle', 0.2, 0.2); this.playNoise(0.2, 1000, 100, 0.3); }
+    sfxSplash() { this.playNoise(0.4, 600, 50, 0.6); }
+    sfxBite() { this.playTone(880, 'square', 0.1, 0.2); setTimeout(()=>this.playTone(1100,'square',0.2, 0.2),100); }
+    sfxWin() { [523, 659, 784, 1046].forEach((f, i) => setTimeout(() => this.playTone(f, 'sine', 0.3, 0.3), i*100)); }
+    sfxFail() { this.playTone(150, 'sawtooth', 0.5, 0.4); }
+}
+
+const audio = new AudioManager();
+
+function toggleAudio() {
+    audio.isMuted = !audio.isMuted;
+    const btn = document.getElementById('muteBtn');
+    if(audio.isMuted) {
+        btn.innerText = '🔇'; audio.stopBGM();
+    } else {
+        btn.innerText = '🔊'; if (window.game) audio.startBGM();
+    }
+}
+
+function startGame() {
+    document.getElementById('startScreen').style.display = 'none';
+    audio.init();
+    audio.startBGM();
+    window.game = new Game();
+}
+
+// === 2. 游戏逻辑 ===
+const FISH_TYPES = [
+    { name: "蓝条鱼", color: "#3498db", scale: 0.8, speed: 60, weight: 1.0 },
+    { name: "红绸鱼", color: "#e74c3c", scale: 1.0, speed: 70, weight: 1.2 },
+    { name: "黄金鲤", color: "#f1c40f", scale: 1.3, speed: 40, weight: 1.5 }
+];
+
+class Game {
+    constructor() {
+        this.canvas = document.getElementById('gameCanvas');
+        this.ctx = this.canvas.getContext('2d');
+        
+        // 响应式处理
+        this.resize();
+        window.addEventListener('resize', () => this.resize());
+
+        this.level = 1;
+        this.bait = 5;
+        this.caught = 0;
+        this.state = 'IDLE';
+        
+        // 统一输入状态 (兼容 Mouse 和 Touch)
+        this.input = { x: 0, y: 0, down: false };
+        
+        this.power = 0; this.powerDir = 1;
+        this.tension = 0;
+        this.MAX_POWER = 800;
+        
+        this.fishes = [];
+        this.obstacles = [];
+        this.particles = [];
+        this.waves = [];
+        
+        this.lure = { x: this.P_X, y: this.P_Y, z: 0, state: null };
+        this.rodTip = { x: this.P_X, y: this.P_Y }; 
+        
+        this.hookedFish = null;
+        this.targetFish = null;
+        this.time = 0;
+        this.lastTime = performance.now();
+
+        this.initInputSystem();
+        this.initBackgroundWaves();
+        this.loadLevel();
+        this.loop();
+    }
+
+    resize() {
+        this.width = window.innerWidth;
+        this.height = window.innerHeight;
+        this.canvas.width = this.width;
+        this.canvas.height = this.height;
+        
+        // 玩家永远在底部居中
+        this.P_X = this.width / 2;
+        this.P_Y = this.height - 80;
+        
+        if(this.rodTip) this.rodTip = { x: this.P_X, y: this.P_Y };
+    }
+
+    vibrate(pattern) {
+        // 只有支持的设备（安卓手机）才会震动，PC浏览器会忽略
+        if ("vibrate" in navigator) {
+            try { navigator.vibrate(pattern); } catch(e){}
+        }
+    }
+
+    // === 核心：双模输入处理 ===
+    initInputSystem() {
+        // 1. 鼠标事件
+        this.canvas.addEventListener('mousedown', (e) => this.handleStart(e.clientX, e.clientY));
+        this.canvas.addEventListener('mousemove', (e) => this.handleMove(e.clientX, e.clientY));
+        window.addEventListener('mouseup', () => this.handleEnd()); // 绑定在Window上防止拖出画布失效
+
+        // 2. 触摸事件
+        this.canvas.addEventListener('touchstart', (e) => {
+            e.preventDefault(); // 阻止滚动
+            this.handleStart(e.touches[0].clientX, e.touches[0].clientY);
+        }, {passive: false});
+        
+        this.canvas.addEventListener('touchmove', (e) => {
+            e.preventDefault();
+            this.handleMove(e.touches[0].clientX, e.touches[0].clientY);
+        }, {passive: false});
+
+        this.canvas.addEventListener('touchend', (e) => {
+            e.preventDefault();
+            this.handleEnd();
+        });
+    }
+
+    handleStart(x, y) {
+        if (this.state === 'ANIMATING') return;
+        this.input.x = x; this.input.y = y;
+        this.input.down = true;
+
+        if (this.state === 'IDLE') {
+            this.state = 'CHARGING'; this.power = 50; this.powerDir = 1;
+        } else if (this.state === 'WAITING') {
+            if (this.lure.state === 'BITING') this.hookFish();
+            else if (this.lure.state === 'NIBBLING') this.fail("提竿过早！");
+            else this.state = 'REELING_EMPTY';
+        }
+    }
+
+    handleMove(x, y) {
+        this.input.x = x; this.input.y = y;
+    }
+
+    handleEnd() {
+        if (!this.input.down) return;
+        this.input.down = false;
+        if (this.state === 'CHARGING') this.castLure();
+    }
+
+    initBackgroundWaves() {
+        this.waves = Array.from({length:20}, () => ({
+            x: Math.random()*this.width, y: Math.random()*this.height,
+            w: 20+Math.random()*40, spd: 10+Math.random()*20
+        }));
+    }
+
+    loadLevel() {
+        this.state = 'IDLE';
+        this.caught = 0;
+        this.resetLure();
+        this.obstacles = [];
+        this.fishes = [];
+        
+        let obsCount = Math.min(8, 3 + this.level);
+        for(let i=0; i<obsCount; i++) {
+            let obs = {
+                type: Math.random()>0.5 ? 0 : 1,
+                x: Math.random() * (this.width - 100) + 50,
+                y: Math.random() * (this.height * 0.6) + 100,
+                r: 25 + Math.random()*20,
+                angle: Math.random()*6.28
+            };
+            if (this.checkSafe(obs, 120)) this.obstacles.push(obs);
+        }
+
+        let fishCount = 4 + Math.ceil(this.level/2);
+        for(let i=0; i<fishCount; i++) {
+            let type = FISH_TYPES[Math.floor(Math.random() * FISH_TYPES.length)];
+            let f = { 
+                ...type, 
+                x: Math.random()*(this.width-100)+50, y: Math.random()*(this.height*0.6)+100, 
+                angle: 0, state: 'WANDER', timer: 0, target: {x:0, y:0} 
+            };
+            this.pickRoamTarget(f);
+            this.fishes.push(f);
+        }
+        this.updateUI();
+    }
+
+    checkSafe(pos, buffer) {
+        for(let o of this.obstacles) if(this.dist(pos, o) < pos.r + o.r + 10) return false;
+        if(this.dist(pos, {x:this.P_X, y:this.P_Y}) < buffer) return false;
+        return true;
+    }
+
+    resetLure() {
+        this.state = 'IDLE';
+        this.lure = { x: this.P_X, y: this.P_Y, z: 0, state: null };
+        this.hookedFish = null;
+        this.targetFish = null;
+        this.tension = 0;
+    }
+
+    castLure() {
+        let dx = this.input.x - this.P_X;
+        let dy = this.input.y - this.P_Y;
+        let ang = Math.atan2(dy, dx);
+        
+        if (ang > 0) ang = -Math.PI/4; 
+        if (ang < -Math.PI) ang = -Math.PI*0.75;
+
+        let d = Math.max(150, this.power * (this.height/800)); 
+        
+        this.lure.sx = this.P_X; this.lure.sy = this.P_Y;
+        this.lure.tx = this.P_X + Math.cos(ang) * d;
+        this.lure.ty = this.P_Y + Math.sin(ang) * d;
+        
+        this.lure.tx = Math.max(20, Math.min(this.width-20, this.lure.tx));
+        this.lure.ty = Math.max(100, Math.min(this.height-150, this.lure.ty));
+
+        this.lure.totalTime = 0.6;
+        this.lure.time = 0;
+        this.state = 'CASTING';
+        this.power = 0;
+        audio.sfxCast();
+    }
+
+    loop() {
+        let now = performance.now();
+        let dt = Math.min((now - this.lastTime)/1000, 0.1);
+        this.lastTime = now;
+        this.time += dt;
+
+        this.update(dt);
+        this.draw();
+        requestAnimationFrame(() => this.loop());
+    }
+
+    update(dt) {
+        this.waves.forEach(w => { w.x += w.spd*dt; if(w.x > this.width+50) w.x=-50; });
+        for(let i=this.particles.length-1; i>=0; i--) {
+            let p = this.particles[i];
+            p.x += p.vx; p.y += p.vy; p.life -= dt;
+            if(p.life<=0) this.particles.splice(i,1);
+        }
+
+        if (this.state === 'CHARGING') {
+            this.power += this.powerDir * dt * 900;
+            if (this.power > this.MAX_POWER || this.power < 50) this.powerDir *= -1;
+        }
+        else if (this.state === 'CASTING') {
+            this.lure.time += dt;
+            let t = this.lure.time / this.lure.totalTime;
+            if (t >= 1) {
+                this.state = 'WAITING';
+                this.lure.x = this.lure.tx; this.lure.y = this.lure.ty; this.lure.z = 0;
+                this.lure.state = 'FLOAT';
+                audio.sfxSplash();
+                this.vibrate(30); 
+                this.spawnParticles(this.lure.x, this.lure.y, 20, 'white');
+            } else {
+                this.lure.x = this.lure.sx + (this.lure.tx - this.lure.sx) * t;
+                this.lure.y = this.lure.sy + (this.lure.ty - this.lure.sy) * t;
+                this.lure.z = Math.sin(t * Math.PI) * 200;
+            }
+        }
+        else if (this.state === 'WAITING') {
+            this.updateBite(dt);
+        }
+        else if (this.state === 'REELING_EMPTY') {
+            if (this.input.down) {
+                let d = this.dist(this.lure, this.rodTip);
+                if (d < 20) { this.resetLure(); return; }
+                let ang = Math.atan2(this.rodTip.y - this.lure.y, this.rodTip.x - this.lure.x);
+                this.lure.x += Math.cos(ang) * 400 * dt;
+                this.lure.y += Math.sin(ang) * 400 * dt;
+                if (this.checkCollision(this.lure, 5)) this.fail("挂底！卡在石头里");
+            }
+        }
+        else if (this.state === 'HOOKED') {
+            this.updateHooked(dt);
+        }
+
+        this.updateFishes(dt);
+    }
+
+    updateBite(dt) {
+        if (!this.targetFish) {
+            for (let f of this.fishes) {
+                if (f.state === 'WANDER' && this.dist(f, this.lure) < 120) {
+                    this.targetFish = f; f.state = 'INTERESTED'; break;
+                }
+            }
+        }
+        
+        if (this.targetFish) {
+            let f = this.targetFish;
+            let d = this.dist(f, this.lure);
+            if (d > 10) {
+                let ang = Math.atan2(this.lure.y - f.y, this.lure.x - f.x);
+                f.x += Math.cos(ang) * f.speed * dt;
+                f.y += Math.sin(ang) * f.speed * dt;
+                f.angle = ang;
+            } else {
+                if (this.lure.state === 'FLOAT') {
+                    this.lure.state = 'NIBBLING'; 
+                    this.lure.timer = 0; 
+                    this.lure.nibbleMax = 0.8 + Math.random()*1.2;
+                }
+            }
+        }
+
+        if (this.lure.state === 'NIBBLING') {
+            this.lure.timer += dt;
+            if (Math.random()<0.05) {
+                this.lure.x += (Math.random()-0.5)*5;
+                this.spawnParticles(this.lure.x, this.lure.y, 2, 'white');
+                this.vibrate(20); 
+            }
+            if (this.lure.timer > this.lure.nibbleMax) {
+                this.lure.state = 'BITING'; this.lure.timer = 0;
+                audio.sfxBite();
+                this.vibrate([30, 30]);
+                this.spawnParticles(this.lure.x, this.lure.y, 15, 'white');
+            }
+        } else if (this.lure.state === 'BITING') {
+            this.lure.timer += dt;
+            this.lure.z = -15; 
+            this.lure.x += (Math.random()-0.5)*5; 
+            if (this.lure.timer > 0.8) this.fail("鱼跑了！");
+        }
+    }
+
+    updateHooked(dt) {
+        let f = this.hookedFish;
+        this.lure.x = f.x; this.lure.y = f.y;
+
+        if (this.input.down) {
+            if (this.checkCollision(f, 15)) { this.fail("断线！鱼钻入障碍物"); return; }
+            
+            if (f.mood === 'FURY') {
+                this.tension += dt * 1.5;
+                audio.playNoise(0.1, 400, 200, 0.1);
+                this.spawnParticles(f.x, f.y, 2, 'rgba(255,255,255,0.5)');
+                this.vibrate(80); 
+                if (this.tension > 1.0) { this.fail("断线！拉力过大"); return; }
+            } else {
+                this.tension = Math.max(0, this.tension - dt);
+            }
+
+            let d = this.dist(f, this.rodTip);
+            if (d < 60) { this.success(); return; }
+
+            let pullAng = Math.atan2(this.rodTip.y - f.y, this.rodTip.x - f.x);
+            let spd = 220 / f.weight;
+            f.x += Math.cos(pullAng) * spd * dt;
+            f.y += Math.sin(pullAng) * spd * dt;
+        } else {
+            this.tension = Math.max(0, this.tension - dt * 2);
+            let runAng = Math.atan2(f.y - this.P_Y, f.x - this.P_X);
+            f.x += Math.cos(runAng) * 90 * dt;
+            f.y += Math.sin(runAng) * 90 * dt;
+        }
+
+        f.moodTimer -= dt;
+        if (f.moodTimer <= 0) {
+            if (f.mood === 'CALM') {
+                f.mood = 'FURY'; f.moodTimer = 0.8 + Math.random();
+                this.spawnParticles(f.x, f.y, 10, 'white');
+            } else {
+                f.mood = 'CALM'; f.moodTimer = 1.5 + Math.random();
+            }
+        }
+
+        let baseAngle = Math.atan2(f.y - this.P_Y, f.x - this.P_X);
+        if (f.mood === 'FURY') {
+            f.angle = baseAngle + Math.sin(this.time * 20) * 0.8; 
+            f.x += (Math.random()-0.5)*3;
+            f.y += (Math.random()-0.5)*3;
+        } else {
+            f.angle = baseAngle + Math.sin(this.time * 2) * 0.2;
+        }
+    }
+
+    hookFish() {
+        if (!this.targetFish) return;
+        this.state = 'HOOKED';
+        this.hookedFish = this.targetFish;
+        this.targetFish = null;
+        this.lure.state = null;
+        this.hookedFish.state = 'HOOKED';
+        this.hookedFish.mood = 'FURY'; 
+        this.hookedFish.moodTimer = 1.0;
+        audio.sfxBite();
+        this.vibrate([100, 50, 100]);
+        this.showMsg("中鱼！！", "#2ecc71");
+    }
+
+    updateFishes(dt) {
+        for (let f of this.fishes) {
+            if (f === this.hookedFish) continue;
+            if (f.state === 'WANDER' || f.state === 'FLEE') {
+                let dx = f.target.x - f.x;
+                let dy = f.target.y - f.y;
+                let d = Math.sqrt(dx*dx+dy*dy);
+                if (d < 10) this.pickRoamTarget(f);
+                else {
+                    let spd = f.state==='FLEE' ? 200 : f.speed;
+                    f.x += (dx/d) * spd * dt;
+                    f.y += (dy/d) * spd * dt;
+                    let ta = Math.atan2(dy, dx);
+                    let diff = ta - f.angle;
+                    while(diff < -Math.PI) diff += Math.PI*2;
+                    while(diff > Math.PI) diff -= Math.PI*2;
+                    f.angle += diff * 5 * dt;
+                }
+            }
+            for (let obs of this.obstacles) {
+                if (this.dist(f, obs) < obs.r + 15) {
+                    let ang = Math.atan2(f.y - obs.y, f.x - obs.x);
+                    f.x += Math.cos(ang) * 2; f.y += Math.sin(ang) * 2;
+                }
+            }
+            if (f.x < 20) f.x = 20; if (f.x > this.width-20) f.x = this.width-20;
+            if (f.y < 80) f.y = 80; if (f.y > this.height-100) f.y = this.height-100;
+        }
+    }
+
+    success() {
+        this.caught++;
+        this.state = 'ANIMATING';
+        audio.sfxWin();
+        this.vibrate([100, 100, 100, 100]);
+        this.showMsg(`捕获 ${this.hookedFish.name}!`, "#f1c40f");
+        this.fishes = this.fishes.filter(f => f !== this.hookedFish);
+        this.hookedFish = null;
+        setTimeout(() => {
+            this.updateUI();
+            if (this.caught >= 3) {
+                this.level++;
+                this.showMsg("关卡完成！", "#e67e22");
+                setTimeout(() => this.loadLevel(), 2000);
+            } else {
+                this.resetLure();
+            }
+        }, 1500);
+    }
+
+    fail(reason) {
+        this.bait--;
+        this.updateUI();
+        this.showMsg(reason, "#ff7675");
+        audio.sfxFail();
+        this.vibrate(200);
+        this.state = 'ANIMATING';
+        if (this.bait <= 0) {
+            document.getElementById('gameOverScreen').style.display = 'flex';
+            document.getElementById('endTitle').innerText = "空空如也";
+            document.getElementById('endReason').innerText = reason;
+        } else {
+            setTimeout(() => {
+                if (this.hookedFish) { this.hookedFish.state='WANDER'; this.pickRoamTarget(this.hookedFish); }
+                if (this.targetFish) { this.targetFish.state='FLEE'; this.pickRoamTarget(this.targetFish); }
+                this.resetLure();
+            }, 1500);
+        }
+    }
+
+    dist(p1, p2) { return Math.sqrt((p1.x-p2.x)**2 + (p1.y-p2.y)**2); }
+    
+    checkCollision(entity, buffer) {
+        for (let o of this.obstacles) {
+            if (this.dist(entity, o) < o.r + buffer) return true;
+        }
+        return false;
+    }
+
+    pickRoamTarget(f) {
+        f.target.x = Math.random()*(this.width-100)+50;
+        f.target.y = Math.random()*(this.height*0.6)+100;
+    }
+
+    spawnParticles(x, y, n, c) {
+        for(let i=0; i<n; i++) 
+            this.particles.push({x, y, vx:(Math.random()-0.5)*100, vy:(Math.random()-0.5)*100, life:0.5, c});
+    }
+
+    showMsg(txt, col) {
+        let el = document.getElementById('msgDisplay');
+        el.innerText = txt; el.style.color = col; el.style.opacity = 1;
+        setTimeout(() => el.style.opacity = 0, 1500);
+    }
+
+    updateUI() {
+        document.getElementById('levelDisplay').innerText = this.level;
+        document.getElementById('catchDisplay').innerText = this.caught;
+        document.getElementById('baitDisplay').innerText = this.bait;
+    }
+
+    restartGame() {
+        this.level = 1; this.bait = 5;
+        document.getElementById('gameOverScreen').style.display = 'none';
+        this.loadLevel();
+    }
+
+    draw() {
+        let g = this.ctx.createLinearGradient(0,0,0,this.height);
+        g.addColorStop(0, '#2980b9'); g.addColorStop(1, '#2c3e50');
+        this.ctx.fillStyle = g; this.ctx.fillRect(0,0,this.width,this.height);
+
+        this.ctx.strokeStyle = 'rgba(255,255,255,0.05)'; this.ctx.lineWidth=2;
+        this.waves.forEach(w => {
+            this.ctx.beginPath(); this.ctx.ellipse(w.x, w.y, w.w, 5, 0, 0, 6.28); this.ctx.stroke();
+        });
+
+        for(let o of this.obstacles) {
+            this.ctx.save(); this.ctx.translate(o.x, o.y); this.ctx.rotate(o.angle);
+            this.ctx.fillStyle = 'rgba(0,0,0,0.3)'; 
+            this.ctx.beginPath(); this.ctx.ellipse(5,5,o.r,o.r*0.8,0,0,6.28); this.ctx.fill();
+            if(o.type===0) {
+                this.ctx.fillStyle='#7f8c8d'; this.ctx.beginPath(); this.ctx.arc(0,0,o.r,0,6.28); this.ctx.fill();
+                this.ctx.strokeStyle='#95a5a6'; this.ctx.lineWidth=2; this.ctx.stroke();
+            } else {
+                this.ctx.fillStyle='#5d4037'; this.ctx.beginPath(); this.ctx.roundRect(-o.r, -15, o.r*2, 30, 5); this.ctx.fill();
+            }
+            this.ctx.restore();
+        }
+
+        for(let f of this.fishes) {
+            this.ctx.save(); this.ctx.translate(f.x, f.y); this.ctx.rotate(f.angle); this.ctx.scale(f.scale, f.scale);
+            this.ctx.fillStyle='rgba(0,0,0,0.2)'; this.ctx.beginPath(); this.ctx.ellipse(0,15,20,8,0,0,6.28); this.ctx.fill();
+            this.ctx.fillStyle=f.color;
+            this.ctx.beginPath(); this.ctx.ellipse(0,0,20,10,0,0,6.28); this.ctx.fill();
+            let w = Math.sin(this.time*15 + f.x);
+            this.ctx.beginPath(); this.ctx.moveTo(-15,0); this.ctx.lineTo(-30,-8+w*3); this.ctx.lineTo(-30,8+w*3); this.ctx.fill();
+            this.ctx.fillStyle='white'; this.ctx.beginPath(); this.ctx.arc(10,-4,3,0,6.28); this.ctx.fill();
+            this.ctx.fillStyle='black'; this.ctx.beginPath(); this.ctx.arc(11,-4,1,0,6.28); this.ctx.fill();
+            
+            if (f===this.hookedFish && f.mood==='FURY') {
+                this.ctx.strokeStyle='#e74c3c'; this.ctx.lineWidth=2;
+                this.ctx.beginPath(); this.ctx.arc(0,0,35,0,6.28); this.ctx.stroke();
+            }
+            if (f===this.hookedFish && this.tension>0) {
+                this.ctx.rotate(-f.angle);
+                this.ctx.fillStyle='#e74c3c';
+                this.ctx.fillRect(-20,-40,40*(this.tension/1.0), 5);
+            }
+            this.ctx.restore();
+        }
+
+        this.drawCharacter();
+
+        if (['HOOKED','CASTING','REELING_EMPTY','WAITING'].includes(this.state)) {
+            let lx = this.lure.x, ly = this.lure.y - this.lure.z;
+            this.ctx.beginPath(); 
+            this.ctx.moveTo(this.rodTip.x, this.rodTip.y);
+            if (this.tension > 0 || this.state === 'CASTING') {
+                this.ctx.lineTo(lx, ly);
+            } else {
+                let cx = (this.rodTip.x + lx)/2;
+                let cy = (this.rodTip.y + ly)/2 + 50; 
+                this.ctx.quadraticCurveTo(cx, cy, lx, ly);
+            }
+            this.ctx.strokeStyle = this.tension>0.8 ? '#ff7675' : 'rgba(255,255,255,0.8)';
+            this.ctx.lineWidth = 1;
+            this.ctx.stroke();
+
+            this.ctx.save(); this.ctx.translate(lx, ly);
+            let s = 1 + this.lure.z/200; this.ctx.scale(s,s);
+            this.ctx.fillStyle='white'; this.ctx.beginPath(); this.ctx.arc(0,0,6,0,6.28); this.ctx.fill();
+            this.ctx.fillStyle='#e74c3c'; this.ctx.beginPath(); this.ctx.arc(0,0,6,Math.PI,0); this.ctx.fill();
+            this.ctx.beginPath(); this.ctx.moveTo(0,-6); this.ctx.lineTo(0,-12); this.ctx.strokeStyle='#e74c3c'; this.ctx.lineWidth=2; this.ctx.stroke();
+            if(this.lure.state === 'NIBBLING') {
+                this.ctx.strokeStyle='white'; this.ctx.lineWidth=1; this.ctx.beginPath(); this.ctx.arc(0,0,12,0,6.28); this.ctx.stroke();
+            }
+            if(this.lure.state === 'BITING') {
+                this.ctx.fillStyle='#f1c40f'; this.ctx.font="bold 20px Arial"; this.ctx.fillText("!", 8, -8);
+            }
+            this.ctx.restore();
+        }
+
+        if (this.state === 'CHARGING') {
+            let h = (this.power/this.MAX_POWER)*50;
+            this.ctx.fillStyle = 'rgba(0,0,0,0.5)';
+            this.ctx.fillRect(this.P_X - 25, this.P_Y - 60, 50, 6);
+            this.ctx.fillStyle = h>45 ? '#e74c3c' : '#f1c40f';
+            this.ctx.fillRect(this.P_X - 25, this.P_Y - 60, h, 6);
+        }
+
+        this.particles.forEach(p => {
+            this.ctx.fillStyle=p.c; this.ctx.globalAlpha=p.life;
+            this.ctx.beginPath(); this.ctx.arc(p.x,p.y,2,0,6.28); this.ctx.fill();
+        });
+        this.ctx.globalAlpha=1;
+    }
+
+    drawCharacter() {
+        let ctx = this.ctx;
+        let x = this.P_X; let y = this.P_Y;
+        let bodyAngle = 0; let armAngle = 0; let rodAngle = -Math.PI / 3; let rodBend = 0;
+
+        if (this.state === 'CHARGING') {
+            let ratio = this.power / this.MAX_POWER;
+            armAngle = -ratio * 1.5; rodAngle -= ratio * 1.0;
+        } else if (this.state === 'CASTING') {
+            let t = this.lure.time / this.lure.totalTime;
+            if (t < 0.2) { armAngle = 1.5; rodAngle = 0.2; } else { armAngle = 0.5; rodAngle = -0.5; }
+        } else if (this.state === 'HOOKED' && this.input.down) {
+            bodyAngle = -0.3; rodAngle = -0.5;
+            if (this.tension > 0) {
+                rodBend = this.tension * 20; 
+                rodAngle += this.tension * 0.5; 
+                bodyAngle = -0.5;
+            }
+        }
+
+        ctx.save(); ctx.translate(x, y); ctx.rotate(bodyAngle);
+        ctx.lineWidth = 4; ctx.strokeStyle = '#ecf0f1'; ctx.lineCap = 'round';
+        ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(-10, 20); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(10, 20); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(0, -25); ctx.stroke();
+        ctx.fillStyle = '#ecf0f1'; ctx.beginPath(); ctx.arc(0, -32, 8, 0, 6.28); ctx.fill();
+        ctx.fillStyle = '#f1c40f'; ctx.beginPath(); ctx.rect(-10, -38, 20, 4); ctx.fill();
+        ctx.beginPath(); ctx.arc(0, -38, 8, Math.PI, 0); ctx.fill();
+        ctx.save(); ctx.translate(0, -20); ctx.rotate(armAngle);
+        ctx.strokeStyle = '#bdc3c7'; ctx.beginPath(); ctx.moveTo(0,0); ctx.lineTo(10, 10); ctx.stroke();
+        ctx.strokeStyle = '#ecf0f1'; ctx.beginPath(); ctx.moveTo(0,0); ctx.lineTo(15, 5); ctx.stroke();
+        ctx.translate(15, 5); ctx.rotate(rodAngle);
+        ctx.strokeStyle = '#e67e22'; ctx.lineWidth = 3;
+        
+        if (rodBend > 0) {
+            ctx.beginPath(); ctx.moveTo(0, 0); ctx.quadraticCurveTo(30, 0, 60, rodBend); ctx.stroke();
+            let rodTipLocal = {x: 60, y: rodBend};
+            let m = ctx.getTransform();
+            this.rodTip.x = m.a * rodTipLocal.x + m.c * rodTipLocal.y + m.e;
+            this.rodTip.y = m.b * rodTipLocal.x + m.d * rodTipLocal.y + m.f;
+        } else {
+            ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(60, 0); ctx.stroke();
+            let m = ctx.getTransform();
+            this.rodTip.x = m.a * 60 + m.e;
+            this.rodTip.y = m.b * 60 + m.f;
+        }
+        ctx.fillStyle = '#95a5a6'; ctx.beginPath(); ctx.arc(5, 5, 3, 0, 6.28); ctx.fill();
+        ctx.restore(); ctx.restore();
+    }
+}
+</script>
+</body>
+</html>
